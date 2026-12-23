@@ -99,6 +99,10 @@ struct tts_backend {
     std::function<bool(const tts_voice_upload & up, std::string & err)>                   register_voice;
     std::function<bool(const std::string & name)>                                         remove_voice;
     std::function<std::vector<std::string>()>                                             registered_voices;
+    // True when the adapter keeps registered voices across restarts, reported
+    // as "saved" by GET /v1/audio/voices so a client knows whether it has to
+    // register its voices again.
+    bool                                                                                  voices_saved = false;
 };
 
 struct server_config {
@@ -568,6 +572,7 @@ static void tts_handle_voices(const tts_backend & be, const httplib::Request &, 
         }
     }
     yyjson_mut_obj_add_val(doc, root, "voices", arr);
+    yyjson_mut_obj_add_bool(doc, root, "saved", be.voices_saved);
     char * json = yyjson_mut_write(doc, 0, NULL);
     res.set_content(json ? json : "{}", "application/json");
     if (json) {

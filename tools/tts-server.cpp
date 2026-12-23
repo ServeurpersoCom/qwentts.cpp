@@ -10,10 +10,15 @@
 #include "rvq-file.h"
 #include "version.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -39,6 +44,131 @@ struct voice_entry {
 static std::mutex                                   g_voices_mutex;
 static std::unordered_map<std::string, voice_entry> g_voices;
 
+// --voices-dir: registered voices kept as files, so they survive a restart.
+// A voice is <name>.wav or the <name>.spk / <name>.rvq pair, plus an optional
+// <name>.txt with the transcript. Files put there by hand load the same way.
+namespace fs = std::filesystem;
+
+static const char * const VOICE_EXTS[] = { ".wav", ".spk", ".rvq", ".txt" };
+
+// Names become file names: lowercase letters, digits, space, dot, dash and
+// underscore, starting with a letter or digit. No separators, so nothing
+// outside the directory is ever reachable.
+static bool voice_name_is_safe(const std::string & s) {
+    if (s.empty() || s.size() > 64 || !std::isalnum((unsigned char) s[0]) || s.back() == ' ' || s.back() == '.') {
+        return false;
+    }
+    for (unsigned char c : s) {
+        if (c >= 128 || (!std::isalnum(c) && c != ' ' && c != '.' && c != '-' && c != '_')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool read_file(const fs::path & p, std::string & out) {
+    std::ifstream f(p, std::ios::binary);
+    if (!f) {
+        return false;
+    }
+    out.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    return !f.bad();
+}
+
+// Write next to the target then rename over it: a crash or a full disk
+// leaves the previous file, never half of the new one.
+static bool write_file(const fs::path & p, const std::string & data, std::string & err) {
+    fs::path        tmp = p;
+    std::error_code ec;
+    tmp += ".tmp";
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        fs::permissions(tmp, fs::perms::owner_read | fs::perms::owner_write, ec);
+        f.write(data.data(), (std::streamsize) data.size());
+        f.close();
+        if (!f) {
+            fs::remove(tmp, ec);
+            err = "cannot write " + p.string();
+            return false;
+        }
+    }
+    fs::rename(tmp, p, ec);
+    if (ec) {
+        err = "cannot write " + p.string() + ": " + ec.message();
+        fs::remove(tmp, ec);
+        return false;
+    }
+    return true;
+}
+
+static bool save_voice(const fs::path & dir, const tts_voice_upload & up, std::string & err) {
+    const std::pair<const char *, const std::string *> files[] = {
+        { ".wav", &up.wav      },
+        { ".spk", &up.spk      },
+        { ".rvq", &up.rvq      },
+        { ".txt", &up.ref_text }
+    };
+    for (const auto & f : files) {
+        if (!f.second->empty() && !write_file(dir / (up.name + f.first), *f.second, err)) {
+            return false;
+        }
+    }
+    // Drop what the previous version of this voice had and this one hasn't.
+    for (const auto & f : files) {
+        std::error_code ec;
+        if (f.second->empty() && !fs::remove(dir / (up.name + f.first), ec) && ec) {
+            err = "cannot remove an old file of this voice: " + ec.message();
+            return false;
+        }
+    }
+    return true;
+}
+
+// The voices in the directory, by name. Runs of whitespace in a transcript
+// become one space.
+static std::vector<tts_voice_upload> read_voices(const fs::path & dir) {
+    std::vector<tts_voice_upload> out;
+    std::error_code               ec;
+    for (const auto & e : fs::directory_iterator(dir, ec)) {
+        const std::string ext  = e.path().extension().string();
+        const std::string stem = e.path().stem().string();
+        if (!e.is_regular_file(ec) || (ext != ".wav" && ext != ".spk")) {
+            continue;
+        }
+        tts_voice_upload up;
+        up.name   = tts_voice_name(stem.c_str());
+        auto file = [&](const char * x) {
+            return dir / (stem + x);
+        };
+        if (ext == ".spk" && fs::exists(file(".wav"), ec)) {
+            continue;
+        }
+        bool ok = voice_name_is_safe(up.name) &&
+                  (ext == ".wav" ? read_file(e.path(), up.wav) :
+                                   read_file(e.path(), up.spk) && read_file(file(".rvq"), up.rvq));
+        if (!ok) {
+            fprintf(stderr, "[Server] skipped voice file %s: unusable name or unreadable\n", e.path().string().c_str());
+            continue;
+        }
+        std::string text;
+        if (read_file(file(".txt"), text)) {
+            for (unsigned char c : text) {
+                if (!std::isspace(c)) {
+                    up.ref_text += (char) c;
+                } else if (!up.ref_text.empty() && up.ref_text.back() != ' ') {
+                    up.ref_text += ' ';
+                }
+            }
+            if (!up.ref_text.empty() && up.ref_text.back() == ' ') {
+                up.ref_text.pop_back();
+            }
+        }
+        out.push_back(std::move(up));
+    }
+    std::sort(out.begin(), out.end(), [](const auto & a, const auto & b) { return a.name < b.name; });
+    return out;
+}
+
 static void print_usage(const char * prog) {
     fprintf(stderr, "qwentts.cpp %s\n\n", QWEN_VERSION);
     fprintf(stderr,
@@ -56,7 +186,8 @@ static void print_usage(const char * prog) {
             "  --max-batch <n>         Concurrent requests batched on the GPU (default: 1)\n"
             "  --no-fa                 Disable flash attention\n"
             "  --clamp-fp16            Clamp hidden states to FP16 range\n"
-            "  --codec-chunk-dur <f>   Codec decode chunk duration in seconds, wav responses (default: 24.0)\n",
+            "  --codec-chunk-dur <f>   Codec decode chunk duration in seconds, wav responses (default: 24.0)\n"
+            "  --voices-dir <path>     Keep registered voices in this directory and load them at start\n",
             prog);
 }
 
@@ -73,6 +204,7 @@ int main(int argc, char ** argv) {
     const char *  device      = NULL;
     std::string   model_alias;
     std::string   lang = "auto";
+    std::string   voices_dir;
     server_config cfg;
     bool          use_fa          = true;
     bool          clamp_fp16      = false;
@@ -105,6 +237,8 @@ int main(int argc, char ** argv) {
             max_batch = std::atoi(argv[++i]);
         } else if (!std::strcmp(arg, "--codec-chunk-dur") && i + 1 < argc) {
             codec_chunk_dur = (float) std::atof(argv[++i]);
+        } else if (!std::strcmp(arg, "--voices-dir") && i + 1 < argc) {
+            voices_dir = argv[++i];
         } else {
             print_usage(argv[0]);
             return 1;
@@ -118,6 +252,15 @@ int main(int argc, char ** argv) {
     if (device && !backend_check_device(device)) {
         print_usage(argv[0]);
         return 1;
+    }
+
+    if (!voices_dir.empty()) {
+        std::error_code ec;
+        fs::create_directories(voices_dir, ec);
+        if (!fs::is_directory(voices_dir, ec)) {
+            fprintf(stderr, "[Server] FATAL: --voices-dir %s is not a directory\n", voices_dir.c_str());
+            return 1;
+        }
     }
 
     struct qt_init_params iparams;
@@ -148,7 +291,12 @@ int main(int argc, char ** argv) {
     // pre-extracted .spk / .rvq payloads. Re-registering a name replaces
     // the previous entry. Only base models synthesize from a voice
     // reference, so both payloads are refused on any other model type.
-    be.register_voice = [q](const tts_voice_upload & up, std::string & err) -> bool {
+    // `save` keeps the voice in --voices-dir as well; off while loading it.
+    auto add_voice = [q, &voices_dir](const tts_voice_upload & up, bool save, std::string & err) -> bool {
+        if (save && !voice_name_is_safe(up.name)) {
+            err = "'name' may have letters, digits, spaces and . - _ (at most 64), starting with a letter or digit";
+            return false;
+        }
         const std::string mt = qt_model_type(q);
         if (mt != "base") {
             err = "voice registration is only valid for base models (loaded: " + mt + ")";
@@ -193,8 +341,14 @@ int main(int argc, char ** argv) {
             std::memcpy(entry.ref.ref_codes, codes.data(), codes.size() * sizeof(int32_t));
         }
 
+        // Saved under the lock, so the files and the registry agree when two
+        // clients register or delete the same name at once.
         std::lock_guard<std::mutex> lock(g_voices_mutex);
-        auto                        it = g_voices.find(up.name);
+        if (save && !save_voice(voices_dir, up, err)) {
+            qt_voice_ref_free(&entry.ref);
+            return false;
+        }
+        auto it = g_voices.find(up.name);
         if (it != g_voices.end()) {
             qt_voice_ref_free(&it->second.ref);
             g_voices.erase(it);
@@ -205,11 +359,30 @@ int main(int argc, char ** argv) {
         return true;
     };
 
-    be.remove_voice = [](const std::string & name) -> bool {
+    be.voices_saved   = !voices_dir.empty();
+    be.register_voice = [add_voice, &voices_dir](const tts_voice_upload & up, std::string & err) -> bool {
+        return add_voice(up, !voices_dir.empty(), err);
+    };
+
+    be.remove_voice = [&voices_dir](const std::string & name) -> bool {
         std::lock_guard<std::mutex> lock(g_voices_mutex);
         auto                        it = g_voices.find(name);
         if (it == g_voices.end()) {
             return false;
+        }
+        if (!voices_dir.empty()) {
+            // By scanning, since a file put there by hand may have capitals.
+            std::vector<fs::path> files;
+            for (const auto & e : fs::directory_iterator(voices_dir)) {
+                const std::string ext = e.path().extension().string();
+                if (tts_voice_name(e.path().stem().string().c_str()) == name &&
+                    std::find(std::begin(VOICE_EXTS), std::end(VOICE_EXTS), ext) != std::end(VOICE_EXTS)) {
+                    files.push_back(e.path());
+                }
+            }
+            for (const auto & f : files) {
+                fs::remove(f);  // throws: a 500, rather than "deleted" for a voice that would come back
+            }
         }
         qt_voice_ref_free(&it->second.ref);
         g_voices.erase(it);
@@ -331,6 +504,15 @@ int main(int argc, char ** argv) {
         }
         return 0;
     };
+
+    if (!voices_dir.empty()) {
+        for (const tts_voice_upload & up : read_voices(voices_dir)) {
+            std::string err;
+            if (!add_voice(up, false, err)) {
+                fprintf(stderr, "[Server] voice '%s' not loaded: %s\n", up.name.c_str(), err.c_str());
+            }
+        }
+    }
 
     int rc = tts_server_run(be, cfg);
     qt_free(q);

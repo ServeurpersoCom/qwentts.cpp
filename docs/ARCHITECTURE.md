@@ -641,6 +641,7 @@ Optional:
   --no-fa                 Disable flash attention
   --clamp-fp16            Clamp hidden states to FP16 range
   --codec-chunk-dur <f>   Codec decode chunk duration in seconds, wav responses (default: 24.0)
+  --voices-dir <path>     Keep registered voices in this directory and load them at start
 ```
 
 Endpoints :
@@ -660,7 +661,8 @@ POST   /v1/audio/speech         OAI text-to-speech; response_format "pcm"
                                 defaults, temperature 0 selects greedy
                                 decoding on that stack
 GET    /v1/models               single loaded model, using --alias when set
-GET    /v1/audio/voices         model speakers plus registered cloned voices
+GET    /v1/audio/voices         model speakers plus registered cloned voices;
+                                "saved" tells whether they survive a restart
 POST   /v1/audio/voices         register a cloned voice: {name, ref_text,
                                 wav_b64} extracts server side through
                                 qt_extract_voice_ref, {name, ref_text,
@@ -672,8 +674,12 @@ GET    /health                  liveness probe
 
 A registered voice wins over a model speaker of the same name and
 injects the reference latents into `qt_tts_params` : `ref_text` present
-selects ICL clone mode, absent selects the x-vector-only mode. The
-registry lives in process RAM and every access shares the synthesis
+selects ICL clone mode, absent selects the x-vector-only mode. With
+`--voices-dir`, a registration also writes `<name>.wav` (or `.spk` and
+`.rvq`) and `<name>.txt` there, DELETE removes them, and the directory
+is loaded before the server listens; names are then limited to letters,
+digits, spaces and `. - _`. Without it the
+registry lives in process RAM only. Every access shares the synthesis
 mutex, so registration (which runs the extraction on the GPU) and
 lookups never race a running synthesis.
 
